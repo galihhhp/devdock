@@ -1,0 +1,164 @@
+# devdock
+
+Start, stop and watch your local dev servers from one terminal window. Keyboard-driven, like lazygit.
+
+The point of devdock is that **a service always runs on the port you configured**. No silent port drift. If your port is taken, it refuses and tells you who holds it, instead of quietly starting on `3002` while you keep hitting `3001` wondering why nothing loaded.
+
+```
+┌ devdock ──────────────┬ web ──────────────────────────────────────┐
+│ ● web            3000 │  ready in 812 ms                          │
+│ ○ api            3001 │  ➜ Local: http://web.localhost:3000       │
+│ ◐ admin          3002 │                                           │
+└───────────────────────┴───────────────────────────────────────────┘
+  j/k move  s start/stop  r restart  o open  c copy  d remove  a/A all
+```
+
+## Install
+
+```sh
+cargo install --git https://github.com/galihhhp/devdock
+```
+
+Or from a clone:
+
+```sh
+cargo build --release
+install -m 755 target/release/devdock ~/.local/bin/devdock
+```
+
+Requirements: macOS or Linux. Rust 1.74+ to build.
+
+## Quick start
+
+```sh
+devdock init                 # create ~/.config/devdock/config.toml
+devdock scan                 # find projects with a dev script under your roots
+devdock scan --write         # save what it found
+devdock                      # open the TUI
+```
+
+Already have a list of services somewhere? `devdock add ~/path/to/project` registers one, picking a free port and `name.localhost` automatically.
+
+## The port guarantee
+
+Every service has a `port` in config. That port is the only port it will ever run on:
+
+- the port is passed explicitly (`--port`, or `PORT` env for frameworks without a flag);
+- `--strictPort` is passed where the framework supports it, so the server exits instead of incrementing;
+- after starting, devdock waits for that exact port to answer. If the process exits without binding it, or the port never comes up, the process is killed and the failure is reported with the last log lines;
+- duplicate ports in config are a validation error before anything spawns.
+
+Stopping is safe too. devdock records the PID and process group it started, and only ever kills that group. If a port is held by something devdock did not start, it tells you the PID and refuses to touch it.
+
+## Config
+
+Two layers.
+
+**Machine config** — `~/.config/devdock/config.toml`. Where to look, and any explicit services:
+
+```toml
+roots = ["~/Documents", "~/work"]
+
+[services.api]
+dir  = "~/code/api"
+host = "api.localhost"
+port = 3010
+```
+
+**Project config** — `devdock.toml` committed in the repo. The port travels with the project to any machine:
+
+```toml
+port = 3002
+host = "api.localhost"
+command = "yarn run dev"
+```
+
+`devdock add <dir> --project` writes this file for you. Explicit services in the machine config and discovered project files are merged by name.
+
+Validate anytime:
+
+```sh
+devdock config validate
+devdock config edit      # opens $EDITOR, validates on save
+```
+
+### Fields
+
+| field | default | meaning |
+|---|---|---|
+| `port` | required | locked port, 1–65535 |
+| `host` | required | hostname for `--host` and the URL |
+| `dir` | service name | absolute project path (machine config only) |
+| `command` | `yarn run dev` | the dev command |
+| `adapter` | auto-detected | how to pass host/port |
+| `args` | none | extra args appended verbatim |
+| `env` | none | extra environment variables |
+| `strict_port` | `true` | pass the framework's strict-port flag |
+| `name` | folder name | display name override |
+
+## Adapters
+
+devdock knows how to pass a host and port to:
+
+`nuxt` · `vite` · `next` · `angular` · `astro` · `remix` · `cra` · `generic`
+
+Detection reads `package.json`. Unknown stacks fall back to `generic`, which sets `PORT` — and the post-start port check still applies, so the guarantee holds either way. Override with `adapter = "vite"`.
+
+## Commands
+
+| command | what it does |
+|---|---|
+| `devdock` | open the TUI |
+| `devdock list [--json]` | services and their status |
+| `devdock start\|stop\|restart <name\|all>` | control services |
+| `devdock status <name>` | exit 0 when running on its port |
+| `devdock logs <name> [-f]` | print or follow the log |
+| `devdock add <dir>` | register a project (`--project`, `--port`, `--host`, `--name`) |
+| `devdock remove <name>` | stop and unregister |
+| `devdock port <name> <n>` | change the locked port (`--restart`) |
+| `devdock scan [--write]` | find projects under your roots |
+| `devdock names` | service names, one per line |
+| `devdock completions <shell>` | completion script for zsh, bash or fish |
+| `devdock config path\|edit\|validate` | config helpers |
+
+### TUI keys
+
+`j`/`k` or arrows move · `s` start/stop · `r` restart · `o` open in browser · `c` copy URL · `d` remove (asks first) · `a` start all · `A` stop all · `/` filter · `g`/`G` top/bottom · `q` quit
+
+Logs live in `~/.local/state/devdock/logs/<name>.log`. Service state lives in `~/.local/state/devdock/`.
+
+## Shell completion
+
+```sh
+# zsh
+devdock completions zsh > ~/.zfunc/_devdock
+
+# bash
+devdock completions bash > /etc/bash_completion.d/devdock
+
+# fish
+devdock completions fish > ~/.config/fish/completions/devdock.fish
+```
+
+Service-taking commands complete from `devdock names`.
+
+Wrong names get suggestions: `devdock start adm` → `did you mean: admin-panel?`
+
+## Environment
+
+| variable | purpose |
+|---|---|
+| `DEVDOCK_CONFIG` | override the config path |
+| `DEVDOCK_STATE` | override the state directory |
+| `DEVDOCK_EDITOR` | editor for `config edit` (falls back to `$EDITOR`, then `vi`) |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | respected |
+
+Services start through `$SHELL -lc` so your normal `PATH` (nvm, corepack, mise) is present. Set `shell = ""` in defaults to skip the shell and exec the command directly.
+
+## Why not just run `yarn dev`?
+
+Because after four projects you stop remembering which one is on which port, and `lsof` is not a dashboard. devdock keeps the list, keeps the ports honest, and puts the log next to the status.
+
+## License
+
+MIT

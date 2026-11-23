@@ -1,0 +1,24 @@
+[package]
+name = "devdock"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Start, stop and watch local dev servers from a terminal, with ports locked by config"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/galihhhp/devdock"
+keywords = ["dev-server", "tui", "ports", "local", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ratatui = "0.29"
+crossterm = "0.28"
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+lto = true
+strip = true
