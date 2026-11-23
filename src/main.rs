@@ -11,6 +11,7 @@ compile_error!(
     "devdock supports macOS and Linux only: process groups and signal handling are Unix-specific"
 );
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,13 +24,13 @@ const USAGE: &str = "devdock - local dev servers, port-locked by config
 usage:
   devdock                          open the TUI
   devdock list [--json]            list services and status
-  devdock start|stop|restart <name|all>
+  devdock start|stop|restart <name|group|all>
   devdock status <name>            exit 0 when running on its configured port
   devdock logs <name> [-f]         print the log
 
 setup:
   devdock init                     create a machine config
-  devdock add <dir>                register a project [--project] [--name x] [--host x] [--port n] [--force]
+  devdock add <dir>                register a project [--project] [--name x] [--host x] [--port n] [--group x] [--force]
   devdock remove <name>            stop and unregister a service
   devdock port <name> <n>          change the locked port [--restart]
   devdock scan [--write]           find projects with a dev script under your roots
@@ -40,6 +41,7 @@ config:
 
 shell:
   devdock names                    service names, one per line
+  devdock groups                   group names with their services
   devdock completions <shell>      print completion script (zsh|bash|fish)
 ";
 
@@ -72,6 +74,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         "scan" => run_scan(rest),
         "config" => run_config(rest),
         "names" => run_names(),
+        "groups" => run_groups(),
         "completions" => run_completions(rest),
         "help" | "-h" | "--help" => {
             print!("{}", USAGE);
@@ -139,6 +142,7 @@ fn run_list(args: &[String]) -> Result<i32, String> {
             "port": svc.port,
             "url": svc.url,
             "adapter": svc.adapter,
+            "group": svc.group,
             "status": info.label(),
             "pid": info.pid,
             "owner_pid": info.owner_pid,
@@ -222,6 +226,17 @@ fn suggest(services: &[config::Resolved], target: &str) -> Vec<String> {
     hits.into_iter().take(3).map(|(_, n)| n).collect()
 }
 
+fn groups(services: &[config::Resolved]) -> Vec<&str> {
+    let mut names: Vec<&str> = services
+        .iter()
+        .map(|s| s.group.as_str())
+        .filter(|g| !g.is_empty())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 fn select_services<'a>(
     services: &'a [config::Resolved],
     target: &str,
@@ -233,8 +248,12 @@ fn select_services<'a>(
         return Ok(vec![svc]);
     }
 
+    let members: Vec<&config::Resolved> = services.iter().filter(|s| s.group == target).collect();
+    if !members.is_empty() {
+        return Ok(members);
+    }
+
     let hints = suggest(services, target);
-    let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
     if hints.len() == 1 {
         return Err(format!(
             "unknown service {:?} — did you mean: {}?",
@@ -248,17 +267,61 @@ fn select_services<'a>(
             hints.join(", ")
         ));
     }
+    let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
+    let group_names = groups(services);
     Err(format!(
-        "unknown service {:?} (have: {})",
+        "unknown service or group {:?} (services: {}; groups: {})",
         target,
-        names.join(", ")
+        names.join(", "),
+        if group_names.is_empty() {
+            "none".to_string()
+        } else {
+            group_names.join(", ")
+        }
     ))
+}
+
+fn select_one<'a>(
+    services: &'a [config::Resolved],
+    target: &str,
+) -> Result<&'a config::Resolved, String> {
+    let mut found = select_services(services, target)?;
+    if found.len() > 1 {
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "{:?} is a group of {} ({}); name one service",
+            target,
+            found.len(),
+            names.join(", ")
+        ));
+    }
+    found
+        .pop()
+        .ok_or_else(|| format!("{:?} matched no service", target))
 }
 
 fn run_names() -> Result<i32, String> {
     let (_, rep) = load()?;
     for svc in &rep.services {
         println!("{}", svc.name);
+    }
+    Ok(0)
+}
+
+fn run_groups() -> Result<i32, String> {
+    let (_, rep) = load()?;
+    let mut members: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for svc in &rep.services {
+        if !svc.group.is_empty() {
+            members.entry(&svc.group).or_default().push(&svc.name);
+        }
+    }
+    if members.is_empty() {
+        println!("no groups (set group = \"name\" on a service)");
+        return Ok(0);
+    }
+    for (group, names) in members {
+        println!("{}: {}", group, names.join(", "));
     }
     Ok(0)
 }
@@ -282,10 +345,12 @@ _devdock() {
     'scan:find projects under roots'
     'config:config subcommands'
     'names:print service names'
+    'groups:print groups'
     'completions:print completion script'
     'help:this text'
   )
   services=(${(f)"$(devdock names 2>/dev/null)"})
+  groups=(${(f)"$(devdock groups 2>/dev/null | cut -d: -f1)"})
 
   if (( CURRENT == 2 )); then
     _describe -t commands 'command' subcommands
@@ -294,9 +359,13 @@ _devdock() {
 
   local cmd=${words[2]}
   case $cmd in
-    start|stop|restart|status|logs|log|remove|rm|delete)
+    start|stop|restart)
       _describe -t services 'service' services
+      _describe -t groups 'group' groups
       _describe -t targets 'target' '(all)'
+      ;;
+    status|logs|log|remove|rm|delete)
+      _describe -t services 'service' services
       ;;
     port)
       if (( CURRENT == 3 )); then
@@ -327,16 +396,20 @@ const BASH_COMPLETION: &str = r#"_devdock() {
   local cur cmd names
   cur="${COMP_WORDS[COMP_CWORD]}"
   names=$(devdock names 2>/dev/null)
+  groups=$(devdock groups 2>/dev/null | cut -d: -f1)
 
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "tui list start stop restart status logs init add remove port scan config names completions help" -- "$cur"))
+    COMPREPLY=($(compgen -W "tui list start stop restart status logs init add remove port scan config names groups completions help" -- "$cur"))
     return
   fi
 
   cmd="${COMP_WORDS[1]}"
   case "$cmd" in
-    start|stop|restart|status|logs|log|remove|rm|delete)
-      COMPREPLY=($(compgen -W "$names all" -- "$cur"))
+    start|stop|restart)
+      COMPREPLY=($(compgen -W "$names $groups all" -- "$cur"))
+      ;;
+    status|logs|log|remove|rm|delete)
+      COMPREPLY=($(compgen -W "$names" -- "$cur"))
       ;;
     port)
       if [ "$COMP_CWORD" -eq 2 ]; then
@@ -358,8 +431,9 @@ const BASH_COMPLETION: &str = r#"_devdock() {
 complete -F _devdock devdock
 "#;
 
-const FISH_COMPLETION: &str = r#"complete -c devdock -f -n '__fish_use_subcommand' -a 'tui list start stop restart status logs init add remove port scan config names completions help'
-complete -c devdock -f -n '__fish_seen_subcommand_from start stop restart status logs log remove rm delete' -a '(devdock names 2>/dev/null; echo all)'
+const FISH_COMPLETION: &str = r#"complete -c devdock -f -n '__fish_use_subcommand' -a 'tui list start stop restart status logs init add remove port scan config names groups completions help'
+complete -c devdock -f -n '__fish_seen_subcommand_from start stop restart' -a '(devdock names 2>/dev/null; devdock groups 2>/dev/null | string split -f1 ":"; echo all)'
+complete -c devdock -f -n '__fish_seen_subcommand_from status logs log remove rm delete' -a '(devdock names 2>/dev/null)'
 complete -c devdock -f -n '__fish_seen_subcommand_from port' -a '(devdock names 2>/dev/null)'
 complete -c devdock -f -n '__fish_seen_subcommand_from config' -a 'path edit validate import-zshrc'
 complete -c devdock -f -n '__fish_seen_subcommand_from completions' -a 'zsh bash fish'
@@ -384,19 +458,38 @@ fn run_completions(args: &[String]) -> Result<i32, String> {
 fn run_action(action: &str, args: &[String]) -> Result<i32, String> {
     if args.len() != 1 {
         return Err(format!(
-            "{} needs exactly one target: a service name or 'all'",
+            "{} needs exactly one target: a service name, a group, or 'all'",
             action
         ));
     }
     let (cfg, rep) = load()?;
-    let targets = select_services(&rep.services, &args[0])?;
+    let targets: Vec<config::Resolved> = select_services(&rep.services, &args[0])?
+        .into_iter()
+        .cloned()
+        .collect();
+    let tui = with_tui(&cfg);
+    if targets.len() > 1 {
+        println!("{}: {} services in parallel", action, targets.len());
+    }
+
+    let mut handles = Vec::new();
+    for svc in targets {
+        let action = action.to_string();
+        handles.push(std::thread::spawn(move || {
+            let result = match action.as_str() {
+                "start" => proc::start(&svc, tui, Duration::from_secs(25)),
+                "stop" => proc::stop(&svc, Duration::from_secs(10)),
+                _ => proc::restart(&svc, tui),
+            };
+            (svc, result)
+        }));
+    }
 
     let mut first_err: Option<String> = None;
-    for svc in targets {
-        let result = match action {
-            "start" => proc::start(svc, with_tui(&cfg), Duration::from_secs(25)),
-            "stop" => proc::stop(svc, Duration::from_secs(10)),
-            _ => proc::restart(svc, with_tui(&cfg)),
+    for handle in handles {
+        let (svc, result) = match handle.join() {
+            Ok(v) => v,
+            Err(_) => return Err(format!("{} worker panicked", action)),
         };
         match result {
             Ok(_) => println!("{}: {} ok on port {}", svc.name, action, svc.port),
@@ -419,8 +512,7 @@ fn run_status(args: &[String]) -> Result<i32, String> {
         return Err("status needs exactly one service name".to_string());
     }
     let (_, rep) = load()?;
-    let targets = select_services(&rep.services, &args[0])?;
-    let svc = targets[0];
+    let svc = select_one(&rep.services, &args[0])?;
     let info = proc::status(svc);
     println!("{} {} {}", info.label(), svc.url, svc.dir);
     if info.label() == "running" {
@@ -444,8 +536,7 @@ fn run_logs(args: &[String]) -> Result<i32, String> {
     }
 
     let (_, rep) = load()?;
-    let targets = select_services(&rep.services, name)?;
-    let path = targets[0].log_path.clone();
+    let path = select_one(&rep.services, name)?.log_path.clone();
 
     if !follow {
         let lines = proc::log_tail(&path, 200);
@@ -587,6 +678,7 @@ fn run_add(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut name = String::new();
     let mut host = String::new();
+    let mut group = String::new();
     let mut port: i64 = 0;
     let mut project = false;
     let mut force = false;
@@ -598,7 +690,7 @@ fn run_add(args: &[String]) -> Result<i32, String> {
             project = true;
         } else if a == "--force" || a == "-f" {
             force = true;
-        } else if a == "--name" || a == "--host" || a == "--port" {
+        } else if a == "--name" || a == "--host" || a == "--port" || a == "--group" {
             i += 1;
             if i >= args.len() {
                 return Err(format!("{} needs a value", a));
@@ -607,6 +699,7 @@ fn run_add(args: &[String]) -> Result<i32, String> {
             match a.as_str() {
                 "--name" => name = v.clone(),
                 "--host" => host = v.clone(),
+                "--group" => group = v.clone(),
                 _ => port = v.parse().unwrap_or(0),
             }
         } else if let Some(v) = a.strip_prefix("--name=") {
@@ -615,6 +708,8 @@ fn run_add(args: &[String]) -> Result<i32, String> {
             host = v.to_string();
         } else if let Some(v) = a.strip_prefix("--port=") {
             port = v.parse().unwrap_or(0);
+        } else if let Some(v) = a.strip_prefix("--group=") {
+            group = v.to_string();
         } else if a.starts_with('-') {
             return Err(format!("unknown flag {:?}", a));
         } else if target.is_none() {
@@ -667,6 +762,7 @@ fn run_add(args: &[String]) -> Result<i32, String> {
     let mut svc = config::Service {
         host: host.clone(),
         port: Some(port),
+        group: group.clone(),
         ..config::Service::default()
     };
 
@@ -695,8 +791,8 @@ fn run_remove(args: &[String]) -> Result<i32, String> {
 
     let cfg_path = config::config_path();
     let (_, rep) = discover::build(&cfg_path)?;
-    let targets = select_services(&rep.services, &args[0])?;
-    let note = ops::remove(&cfg_path, targets[0])?;
+    let svc = select_one(&rep.services, &args[0])?;
+    let note = ops::remove(&cfg_path, svc)?;
     println!("{}: {}", args[0], note);
     Ok(0)
 }
@@ -725,8 +821,7 @@ fn run_port(args: &[String]) -> Result<i32, String> {
 
     let cfg_path = config::config_path();
     let (cfg, rep) = discover::build(&cfg_path)?;
-    let targets = select_services(&rep.services, &name)?;
-    let svc = targets[0].clone();
+    let svc = select_one(&rep.services, &name)?.clone();
 
     if svc.port == port {
         println!("{} is already on port {}", svc.name, port);
@@ -777,8 +872,8 @@ fn run_port(args: &[String]) -> Result<i32, String> {
     }
 
     let (_, fresh_rep) = discover::build(&cfg_path)?;
-    let fresh = select_services(&fresh_rep.services, &name)?;
-    proc::restart(fresh[0], with_tui(&cfg))?;
+    let fresh = select_one(&fresh_rep.services, &name)?;
+    proc::restart(fresh, with_tui(&cfg))?;
     println!("{}: restarted on port {}", svc.name, port);
     Ok(0)
 }
@@ -885,4 +980,85 @@ fn run_import(path: &Path, args: &[String]) -> Result<i32, String> {
         base
     );
     run_validate(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svc(name: &str, port: i64, group: &str) -> config::Resolved {
+        config::Resolved {
+            name: name.to_string(),
+            dir: format!("/tmp/{}", name),
+            host: format!("{}.localhost", name),
+            port,
+            command: "yarn run dev".to_string(),
+            adapter: "generic".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            strict_port: true,
+            group: group.to_string(),
+            url: format!("http://{}.localhost:{}", name, port),
+            log_path: format!("/tmp/{}.log", name),
+            source: "config".to_string(),
+            shell: Vec::new(),
+        }
+    }
+
+    fn fixture() -> Vec<config::Resolved> {
+        vec![
+            svc("web", 3000, "front"),
+            svc("api", 3001, "back"),
+            svc("admin", 3002, "front"),
+            svc("bare", 3003, ""),
+        ]
+    }
+
+    fn names(list: &[&config::Resolved]) -> Vec<String> {
+        list.iter().map(|s| s.name.clone()).collect()
+    }
+
+    #[test]
+    fn group_target_resolves_to_its_members() {
+        let services = fixture();
+        let hit = select_services(&services, "front").unwrap();
+        assert_eq!(names(&hit), vec!["web".to_string(), "admin".to_string()]);
+    }
+
+    #[test]
+    fn service_name_beats_a_same_named_group() {
+        let services = vec![svc("web", 3000, "web"), svc("api", 3001, "web")];
+        let hit = select_services(&services, "web").unwrap();
+        assert_eq!(names(&hit), vec!["web".to_string()]);
+    }
+
+    #[test]
+    fn all_still_means_every_service() {
+        let services = fixture();
+        assert_eq!(select_services(&services, "all").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn unknown_target_lists_the_groups() {
+        let services = fixture();
+        let err = match select_services(&services, "zzzzzzzz") {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("front"), "{}", err);
+        assert!(err.contains("back"), "{}", err);
+    }
+
+    #[test]
+    fn single_target_commands_refuse_a_group() {
+        let services = fixture();
+        assert!(select_one(&services, "front").is_err());
+        assert_eq!(select_one(&services, "api").unwrap().name, "api");
+    }
+
+    #[test]
+    fn groups_skips_services_without_one() {
+        let services = fixture();
+        assert_eq!(groups(&services), vec!["back", "front"]);
+    }
 }

@@ -10,7 +10,7 @@ The point of devdock is that **a service always runs on the port you configured*
 │ ○ api            3001 │  ➜ Local: http://web.localhost:3000       │
 │ ◐ admin          3002 │                                           │
 └───────────────────────┴───────────────────────────────────────────┘
-  j/k move  s start/stop  r restart  o open  c copy  d remove  a/A all
+  j/k move  s start/stop  r restart  o open  c copy  d remove  a/A shown
 ```
 
 ## Install
@@ -95,6 +95,29 @@ devdock config edit      # opens $EDITOR, validates on save
 | `env` | none | extra environment variables |
 | `strict_port` | `true` | pass the framework's strict-port flag |
 | `name` | folder name | display name override |
+| `group` | none | start/stop this service with others: `devdock start <group>` |
+
+### Groups
+
+A group is just a name on a service. Give two or more services the same `group` and they move together:
+
+```toml
+[services.web]
+group = "shop"
+port = 3000
+
+[services.api]
+group = "shop"
+port = 3001
+```
+
+```sh
+devdock start shop     # both, in parallel
+devdock stop shop
+devdock groups         # shop: api, web
+```
+
+A service name always wins over a group name. `status`, `logs`, `port` and `remove` take one service, so they refuse a group and list its members instead.
 
 ## Adapters
 
@@ -110,20 +133,21 @@ Detection reads `package.json`. Unknown stacks fall back to `generic`, which set
 |---|---|
 | `devdock` | open the TUI |
 | `devdock list [--json]` | services and their status |
-| `devdock start\|stop\|restart <name\|all>` | control services |
+| `devdock start\|stop\|restart <name\|group\|all>` | control services, one process per service in parallel |
 | `devdock status <name>` | exit 0 when running on its port |
 | `devdock logs <name> [-f]` | print or follow the log |
-| `devdock add <dir>` | register a project (`--project`, `--port`, `--host`, `--name`) |
+| `devdock add <dir>` | register a project (`--project`, `--port`, `--host`, `--name`, `--group`) |
 | `devdock remove <name>` | stop and unregister |
 | `devdock port <name> <n>` | change the locked port (`--restart`) |
 | `devdock scan [--write]` | find projects under your roots |
 | `devdock names` | service names, one per line |
+| `devdock groups` | group names with their services |
 | `devdock completions <shell>` | completion script for zsh, bash or fish |
 | `devdock config path\|edit\|validate` | config helpers |
 
 ### TUI keys
 
-`j`/`k` or arrows move · `s` start/stop · `r` restart · `o` open in browser · `c` copy URL · `d` remove (asks first) · `a` start all · `A` stop all · `/` filter · `g`/`G` top/bottom · `q` quit
+`j`/`k` or arrows move · `s` start/stop · `r` restart · `o` open in browser · `c` copy URL · `d` remove (asks first) · `a`/`A` start/stop everything shown (narrow it with `/`) · `/` filter · `g`/`G` top/bottom · `q` quit
 
 Logs live in `~/.local/state/devdock/logs/<name>.log`. Service state lives in `~/.local/state/devdock/`.
 

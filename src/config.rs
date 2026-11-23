@@ -70,7 +70,6 @@ pub struct Resolved {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub strict_port: bool,
-    #[allow(dead_code)]
     pub group: String,
     pub url: String,
     pub log_path: String,

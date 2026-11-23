@@ -48,7 +48,11 @@ impl App {
         let q = self.filter.to_lowercase();
         let mut out = Vec::new();
         for (i, svc) in self.services.iter().enumerate() {
-            let hay = format!("{} {} {} {}", svc.name, svc.host, svc.url, svc.dir).to_lowercase();
+            let hay = format!(
+                "{} {} {} {} {}",
+                svc.name, svc.group, svc.host, svc.url, svc.dir
+            )
+            .to_lowercase();
             if hay.contains(&q) {
                 out.push(i);
             }
@@ -329,69 +333,28 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &std::sync::mpsc::Sender<Msg>) -
             }
         }
         KeyCode::Char('a') => {
-            let targets: Vec<Resolved> = app
-                .services
-                .iter()
+            let shown: Vec<Resolved> = app
+                .visible()
+                .into_iter()
+                .map(|i| app.services[i].clone())
                 .filter(|s| !app.busy.contains(&s.name))
-                .filter(|s| {
-                    let owned = app.infos.get(&s.name).map(|i| i.owned).unwrap_or(false);
-                    !owned
-                })
-                .cloned()
+                .filter(|s| !app.infos.get(&s.name).map(|i| i.owned).unwrap_or(false))
                 .collect();
-            if targets.is_empty() {
-                return false;
+            for svc in shown {
+                spawn_action(app, tx, svc, true);
             }
-            for s in &targets {
-                app.busy.insert(s.name.clone());
-            }
-            let with_tui = app.with_tui;
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut first_err: Option<String> = None;
-                for svc in targets {
-                    let res = proc::start(&svc, with_tui, Duration::from_secs(25));
-                    if let Err(e) = res {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                let _ = tx.send(Msg::Action {
-                    label: "start all".to_string(),
-                    err: first_err,
-                });
-            });
         }
         KeyCode::Char('A') => {
-            let targets: Vec<Resolved> = app
-                .services
-                .iter()
+            let shown: Vec<Resolved> = app
+                .visible()
+                .into_iter()
+                .map(|i| app.services[i].clone())
                 .filter(|s| !app.busy.contains(&s.name))
                 .filter(|s| app.infos.get(&s.name).map(|i| i.owned).unwrap_or(false))
-                .cloned()
                 .collect();
-            if targets.is_empty() {
-                return false;
+            for svc in shown {
+                spawn_action(app, tx, svc, false);
             }
-            for s in &targets {
-                app.busy.insert(s.name.clone());
-            }
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut first_err: Option<String> = None;
-                for svc in targets {
-                    if let Err(e) = proc::stop(&svc, Duration::from_secs(10)) {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                let _ = tx.send(Msg::Action {
-                    label: "stop all".to_string(),
-                    err: first_err,
-                });
-            });
         }
         KeyCode::Char('o') => {
             if let Some(svc) = app.selected().cloned() {
@@ -431,6 +394,24 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &std::sync::mpsc::Sender<Msg>) -
         _ => {}
     }
     false
+}
+
+fn spawn_action(app: &mut App, tx: &std::sync::mpsc::Sender<Msg>, svc: Resolved, start: bool) {
+    app.busy.insert(svc.name.clone());
+    let tx = tx.clone();
+    let with_tui = app.with_tui;
+    std::thread::spawn(move || {
+        let err = if start {
+            proc::start(&svc, with_tui, Duration::from_secs(25))
+        } else {
+            proc::stop(&svc, Duration::from_secs(10))
+        }
+        .err();
+        let _ = tx.send(Msg::Action {
+            label: svc.name,
+            err,
+        });
+    });
 }
 
 fn dot(label: &str) -> (Span<'static>, Color) {
@@ -513,7 +494,7 @@ fn draw(f: &mut Frame, app: &App) {
         ])
     } else {
         Line::from(Span::styled(
-            " j/k move  s start/stop  r restart  o open  c copy  d remove  a/A all  / filter  q quit",
+            " j/k move  s start/stop  r restart  o open  c copy  d remove  a/A shown  / filter  q quit",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -628,7 +609,11 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{} · {} ", i.label(), svc.url),
+                if svc.group.is_empty() {
+                    format!("{} · {} ", i.label(), svc.url)
+                } else {
+                    format!("{} · {} · {} ", svc.group, i.label(), svc.url)
+                },
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
