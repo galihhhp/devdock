@@ -179,6 +179,40 @@ Wrong names get suggestions: `devdock start adm` → `did you mean: admin-panel?
 
 Services start through `$SHELL -lc` so your normal `PATH` (nvm, corepack, mise) is present. Set `shell = ""` in defaults to skip the shell and exec the command directly.
 
+## Rex integration (optional)
+
+Toggle devdock as a floating pane from [rex](https://www.superlogical.com/rex).
+
+1. Copy the plugin into your rex config directory:
+
+   cp rex/devdock.lua ~/.config/rex/devdock.lua
+
+2. Load it at the end of `~/.config/rex/init.lua`:
+
+   dofile(os.getenv("HOME") .. "/.config/rex/devdock.lua").setup({ key = "cmd+shift+s" })
+
+3. Reload and confirm:
+
+   rex config reload
+   rex keymap | grep devdock
+
+Then `cmd+shift+s` opens devdock in a floating layer, focused on the
+current pane's directory. Pressing it again hides it.
+
+Options passed to `setup`:
+
+| key     | default        | meaning                             |
+|---------|----------------|-------------------------------------|
+| key     | cmd+shift+s    | key binding, nil to disable         |
+| command | resolved       | devdock binary, looked up on PATH   |
+| ratio   | 0.4            | split size when float is false      |
+| float   | true           | floating layer instead of a split   |
+| bounds  | {0,0,1,1}      | floating layer bounds               |
+
+Pick a key that is free on your machine. Shortcuts set in the rex client
+app take priority over `init.lua`, so a key that already does something in
+rex will keep doing that.
+
 ## Why not just run `yarn dev`?
 
 Because after four projects you stop remembering which one is on which port, and `lsof` is not a dashboard. devdock keeps the list, keeps the ports honest, and puts the log next to the status.
