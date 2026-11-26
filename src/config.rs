@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_FILE: &str = "devdock.toml";
+pub const DEFAULT_COMMAND: &str = "yarn run dev";
 
 #[derive(Deserialize, Serialize, Default, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -262,7 +263,7 @@ impl Config {
             command = defaults.command.clone();
         }
         if command.is_empty() {
-            command = "yarn run dev".to_string();
+            command = DEFAULT_COMMAND.to_string();
         }
 
         let mut adapter = svc.adapter.clone();

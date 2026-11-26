@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::{self, Resolved};
@@ -177,11 +178,12 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn build_command(svc: &Resolved, with_tui: bool) -> Option<Command> {
+fn build_command(svc: &Resolved, with_tui: bool, path: Option<&str>) -> Option<Command> {
     let args = adapter_args(svc, with_tui);
+    let command = resolve_command(svc, path);
 
     if svc.shell.is_empty() {
-        let parts: Vec<&str> = svc.command.split_whitespace().collect();
+        let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
             return None;
         }
@@ -194,7 +196,7 @@ fn build_command(svc: &Resolved, with_tui: bool) -> Option<Command> {
         return Some(cmd);
     }
 
-    let mut argv: Vec<String> = vec![svc.command.clone()];
+    let mut argv: Vec<String> = vec![command];
     argv.extend(args);
     let script = format!("cd {} && exec {}", shell_quote(&svc.dir), argv.join(" "));
     let mut cmd = Command::new(&svc.shell[0]);
@@ -202,13 +204,136 @@ fn build_command(svc: &Resolved, with_tui: bool) -> Option<Command> {
     Some(cmd)
 }
 
-fn apply_env(cmd: &mut Command, svc: &Resolved) {
+fn effective_path(svc: &Resolved) -> Option<String> {
+    if let Some(p) = svc.env.get("PATH") {
+        if !p.is_empty() {
+            return Some(p.clone());
+        }
+    }
+    shell_path(&env_shell(svc))
+}
+
+fn which(bin: &str, path: Option<&str>) -> bool {
+    let dirs = match path {
+        Some(p) => p.to_string(),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+    dirs.split(':').filter(|d| !d.is_empty()).any(|d| {
+        match fs::metadata(Path::new(d).join(bin)) {
+            Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    })
+}
+
+fn project_pm(dir: &str) -> String {
+    let manifest = Path::new(dir).join("package.json");
+    if let Ok(raw) = fs::read_to_string(&manifest) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(spec) = json.get("packageManager").and_then(|v| v.as_str()) {
+                let name = spec.split('@').next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    let locks = [
+        ("bun.lockb", "bun"),
+        ("bun.lock", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+    ];
+    for (file, pm) in locks {
+        if Path::new(dir).join(file).is_file() {
+            return pm.to_string();
+        }
+    }
+    "yarn".to_string()
+}
+
+fn runner_command(pm: &str, path: Option<&str>) -> String {
+    let corepack_able = matches!(pm, "yarn" | "pnpm" | "npm");
+    let runner = if which(pm, path) {
+        pm.to_string()
+    } else if corepack_able && which("corepack", path) {
+        format!("corepack {}", pm)
+    } else {
+        pm.to_string()
+    };
+    format!("{} run dev", runner)
+}
+
+fn resolve_command(svc: &Resolved, path: Option<&str>) -> String {
+    if svc.command != config::DEFAULT_COMMAND {
+        return svc.command.clone();
+    }
+    runner_command(&project_pm(&svc.dir), path)
+}
+
+const PATH_MARK: &str = "__DEVDOCK_PATH__";
+
+fn env_shell(svc: &Resolved) -> String {
+    if let Some(first) = svc.shell.first() {
+        if !first.is_empty() {
+            return first.clone();
+        }
+    }
+    match std::env::var("SHELL") {
+        Ok(s) if !s.is_empty() => s,
+        _ => "/bin/sh".to_string(),
+    }
+}
+
+fn shell_path(shell: &str) -> Option<String> {
+    let script = format!("printf '{0}%s{0}' \"$PATH\"", PATH_MARK);
+    let mut child = Command::new(shell)
+        .args(["-ilc", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut buf = String::new();
+    child.stdout.take()?.read_to_string(&mut buf).ok()?;
+    let start = buf.find(PATH_MARK)? + PATH_MARK.len();
+    let rest = &buf[start..];
+    let end = rest.find(PATH_MARK)?;
+    let path = rest[..end].trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn apply_env(cmd: &mut Command, svc: &Resolved, path: Option<&str>) {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in svc.env.iter() {
         merged.insert(k.clone(), v.clone());
     }
     for (k, v) in adapter_env(svc) {
         merged.entry(k).or_insert(v);
+    }
+    if !merged.contains_key("PATH") {
+        if let Some(p) = path {
+            merged.insert("PATH".to_string(), p.to_string());
+        }
     }
     merged.insert("NUXT_PORT".to_string(), svc.port.to_string());
     for (k, v) in merged {
@@ -257,7 +382,8 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
         svc.name, stamp, svc.adapter, svc.port
     );
 
-    let mut cmd = match build_command(svc, with_tui) {
+    let path = effective_path(svc);
+    let mut cmd = match build_command(svc, with_tui, path.as_deref()) {
         Some(c) => c,
         None => return Err(format!("{}: command is empty", svc.name)),
     };
@@ -267,7 +393,7 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
     cmd.stdout(out)
         .stderr(err)
         .stdin(std::process::Stdio::null());
-    apply_env(&mut cmd, svc);
+    apply_env(&mut cmd, svc, path.as_deref());
     cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -387,4 +513,66 @@ pub fn restart(svc: &Resolved, with_tui: bool) -> Result<(), String> {
         stop(svc, Duration::from_secs(10))?;
     }
     start(svc, with_tui, Duration::from_secs(25))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("devdock-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_bin(dir: &Path, name: &str) {
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        let mut perm = fs::metadata(&path).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&path, perm).unwrap();
+    }
+
+    #[test]
+    fn pm_from_package_manager_field() {
+        let dir = tmpdir("pm-field");
+        fs::write(dir.join("package.json"), r#"{"packageManager":"pnpm@9.12.0"}"#).unwrap();
+        assert_eq!(project_pm(dir.to_str().unwrap()), "pnpm");
+    }
+
+    #[test]
+    fn pm_from_lockfile() {
+        let dir = tmpdir("pm-lock");
+        fs::write(dir.join("bun.lockb"), "").unwrap();
+        assert_eq!(project_pm(dir.to_str().unwrap()), "bun");
+    }
+
+    #[test]
+    fn pm_defaults_to_yarn() {
+        let dir = tmpdir("pm-default");
+        assert_eq!(project_pm(dir.to_str().unwrap()), "yarn");
+    }
+
+    #[test]
+    fn runner_prefers_binary_on_path() {
+        let dir = tmpdir("runner-bin");
+        fake_bin(&dir, "yarn");
+        assert_eq!(runner_command("yarn", dir.to_str()), "yarn run dev");
+    }
+
+    #[test]
+    fn runner_falls_back_to_corepack() {
+        let dir = tmpdir("runner-corepack");
+        fake_bin(&dir, "corepack");
+        assert_eq!(runner_command("yarn", dir.to_str()), "corepack yarn run dev");
+        assert_eq!(runner_command("pnpm", dir.to_str()), "corepack pnpm run dev");
+    }
+
+    #[test]
+    fn runner_leaves_bun_bare() {
+        let dir = tmpdir("runner-bun");
+        fake_bin(&dir, "corepack");
+        assert_eq!(runner_command("bun", dir.to_str()), "bun run dev");
+    }
 }
