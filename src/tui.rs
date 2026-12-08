@@ -22,7 +22,11 @@ use crate::platform;
 use crate::proc::{self, Info};
 
 enum Msg {
-    Action { label: String, err: Option<String> },
+    Action {
+        label: String,
+        verb: &'static str,
+        err: Option<String>,
+    },
 }
 
 struct App {
@@ -180,7 +184,7 @@ pub fn run(
 fn drain_actions(app: &mut App, rx: &Receiver<Msg>) {
     loop {
         match rx.try_recv() {
-            Ok(Msg::Action { label, err }) => {
+            Ok(Msg::Action { label, verb, err }) => {
                 app.busy.remove(&label);
                 match err {
                     Some(e) => {
@@ -188,7 +192,18 @@ fn drain_actions(app: &mut App, rx: &Receiver<Msg>) {
                         app.note_err = true;
                     }
                     None => {
-                        app.note = format!("{} ok", label);
+                        let word = match verb {
+                            "start" => "started",
+                            "restart" => "restarted",
+                            _ => "stopped",
+                        };
+                        let port = app
+                            .services
+                            .iter()
+                            .find(|s| s.name == label)
+                            .map(|s| s.port)
+                            .unwrap_or(0);
+                        app.note = format!("{} {} on port {}", label, word, port);
                         app.note_err = false;
                     }
                 }
@@ -309,6 +324,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &std::sync::mpsc::Sender<Msg>) -
                     };
                     let _ = tx.send(Msg::Action {
                         label,
+                        verb: if owned { "stop" } else { "start" },
                         err: res.err(),
                     });
                 });
@@ -327,6 +343,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &std::sync::mpsc::Sender<Msg>) -
                     let res = proc::restart(&svc, with_tui);
                     let _ = tx.send(Msg::Action {
                         label,
+                        verb: "restart",
                         err: res.err(),
                     });
                 });
@@ -409,6 +426,7 @@ fn spawn_action(app: &mut App, tx: &std::sync::mpsc::Sender<Msg>, svc: Resolved,
         .err();
         let _ = tx.send(Msg::Action {
             label: svc.name,
+            verb: if start { "start" } else { "stop" },
             err,
         });
     });

@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{self, Resolved};
@@ -92,6 +94,7 @@ pub fn alive(pid: i32) -> bool {
     }
     unsafe { libc::kill(pid, 0) == 0 }
 }
+
 
 fn connect_ok(addr: String) -> bool {
     if let Ok(addrs) = addr.to_socket_addrs() {
@@ -398,6 +401,12 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id() as i32;
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_flag = exited.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        exited_flag.store(true, Ordering::SeqCst);
+    });
 
     let st = State {
         name: svc.name.clone(),
@@ -415,27 +424,26 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if listening(&svc.host, svc.port) {
+            if !svc.url.is_empty() {
+                let _ = platform::copy(&svc.url);
+            }
             return Ok(());
         }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                clear_state(&svc.name);
-                let tail = log_tail(&svc.log_path, 12);
-                if tail.is_empty() {
-                    return Err(format!(
-                        "{} exited before binding port {}",
-                        svc.name, svc.port
-                    ));
-                }
+        if exited.load(Ordering::SeqCst) {
+            clear_state(&svc.name);
+            let tail = log_tail(&svc.log_path, 12);
+            if tail.is_empty() {
                 return Err(format!(
-                    "{} exited before binding port {}\n{}",
-                    svc.name,
-                    svc.port,
-                    tail.join("\n")
+                    "{} exited before binding port {}",
+                    svc.name, svc.port
                 ));
             }
-            Ok(None) => {}
-            Err(_) => {}
+            return Err(format!(
+                "{} exited before binding port {}\n{}",
+                svc.name,
+                svc.port,
+                tail.join("\n")
+            ));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
