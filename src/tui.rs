@@ -818,16 +818,13 @@ fn draw_popup(f: &mut Frame, app: &App) {
                     ),
                     Span::raw("  "),
                     Span::styled(
-                        format!("{}", shown),
+                        shown.to_string(),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("▏", Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        "  type to change",
-                        Style::default().fg(Color::Indexed(242)),
-                    ),
+                    Span::styled("  type to change", Style::default().fg(Color::Indexed(242))),
                 ]),
                 Line::from(vec![
                     Span::styled("url   ", Style::default().fg(Color::Cyan)),
@@ -1148,7 +1145,11 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect) {
     app.page = room.max(1);
 
     let (start, end) = log_window(total, app.scroll, room);
-    let visible: Vec<Line> = lines.split_off(start).into_iter().take(end - start).collect();
+    let visible: Vec<Line> = lines
+        .split_off(start)
+        .into_iter()
+        .take(end - start)
+        .collect();
     f.render_widget(Paragraph::new(visible), inner);
 }
 
@@ -1520,7 +1521,10 @@ mod tests {
             log_style(" ERROR failed to bind").fg,
             Some(Color::Indexed(203))
         );
-        assert_eq!(log_style("warning: deprecated").fg, Some(Color::Indexed(179)));
+        assert_eq!(
+            log_style("warning: deprecated").fg,
+            Some(Color::Indexed(179))
+        );
         assert_eq!(log_style("ready in 820ms").fg, Some(Color::Indexed(114)));
         assert_eq!(log_style("plain output").fg, Some(Color::Indexed(250)));
     }

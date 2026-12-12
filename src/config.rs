@@ -360,12 +360,7 @@ pub fn set_key(path: &Path, dotted: &str, raw: &str) -> Result<String, String> {
     Ok(format!("defaults.{} = {}", key, raw))
 }
 
-fn put_fields(
-    table: &mut toml_edit::Table,
-    port: i64,
-    host: &str,
-    group: &str,
-) {
+fn put_fields(table: &mut toml_edit::Table, port: i64, host: &str, group: &str) {
     table.insert("port", toml_edit::value(port));
     table.insert("host", toml_edit::value(host.to_string()));
     if group.is_empty() {
@@ -401,12 +396,7 @@ pub fn set_service_fields(
     write_doc(path, &doc)
 }
 
-pub fn set_project_fields(
-    path: &Path,
-    port: i64,
-    host: &str,
-    group: &str,
-) -> Result<(), String> {
+pub fn set_project_fields(path: &Path, port: i64, host: &str, group: &str) -> Result<(), String> {
     if !(1..=65535).contains(&port) {
         return Err(format!("port {} out of range 1-65535", port));
     }

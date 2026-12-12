@@ -128,9 +128,7 @@ fn marker_ok(st: &State) -> bool {
         return true;
     }
     let fresh = chrono::DateTime::parse_from_rfc3339(&st.started_at)
-        .map(|t| {
-            (chrono::Local::now() - t.with_timezone(&chrono::Local)).num_seconds() < 3
-        })
+        .map(|t| (chrono::Local::now() - t.with_timezone(&chrono::Local)).num_seconds() < 3)
         .unwrap_or(false);
     if fresh {
         return true;

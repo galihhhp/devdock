@@ -5,6 +5,12 @@ cd "$(dirname "$0")"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
+if ! cargo fmt --check >/dev/null 2>&1; then
+  echo "build.sh: formatting differs, run: cargo fmt" >&2
+  cargo fmt --check 2>&1 | grep '^Diff in' | sed 's/ at line.*//' | sort -u >&2
+  exit 1
+fi
+
 cargo check --all-targets --message-format short 2>&1 | tee "$log" >/dev/null
 
 if grep -q 'warning:' "$log"; then
@@ -12,6 +18,18 @@ if grep -q 'warning:' "$log"; then
   grep 'warning:' "$log" >&2
   exit 1
 fi
+
+clippy_log=$(mktemp)
+if ! cargo clippy --all-targets -- -D warnings 2>&1 | tee "$clippy_log" | grep -q .; then
+  :
+fi
+if grep -qE '^(error|warning)' "$clippy_log"; then
+  echo "build.sh: clippy is unhappy, fix before building" >&2
+  grep -E '^(error|warning)' -A 4 "$clippy_log" >&2
+  rm -f "$clippy_log"
+  exit 1
+fi
+rm -f "$clippy_log"
 
 cargo build --release
 

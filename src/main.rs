@@ -902,7 +902,9 @@ fn run_config(args: &[String]) -> Result<i32, String> {
         }
         "set" => {
             if args.len() < 3 {
-                return Err("config set needs <key> <value>, e.g. config set host localhost".to_string());
+                return Err(
+                    "config set needs <key> <value>, e.g. config set host localhost".to_string(),
+                );
             }
             println!("{}", config::set_key(&path, &args[1], &args[2])?);
             Ok(0)
