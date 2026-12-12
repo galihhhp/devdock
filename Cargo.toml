@@ -1,6 +1,6 @@
 [package]
 name = "devdock"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.74"
 description = "Start, stop and watch local dev servers from a terminal, with ports locked by config"
