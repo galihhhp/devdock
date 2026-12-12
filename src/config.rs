@@ -33,6 +33,46 @@ pub struct Defaults {
     pub strict_port: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_tui: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_max_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_start: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host_suffix: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_depth: Option<u32>,
+}
+
+impl Defaults {
+    pub fn log_max_bytes(&self) -> u64 {
+        self.log_max_mb.unwrap_or(10).max(1) * 1024 * 1024
+    }
+
+    pub fn port_start(&self) -> i64 {
+        self.port_start.unwrap_or(3000).clamp(1, 65535)
+    }
+
+    pub fn host_suffix(&self) -> &str {
+        if self.host_suffix.is_empty() {
+            ".localhost"
+        } else {
+            &self.host_suffix
+        }
+    }
+
+    pub fn host_for(&self, name: &str) -> String {
+        if self.host.is_empty() {
+            format!("{}{}", name, self.host_suffix())
+        } else {
+            self.host.clone()
+        }
+    }
+
+    pub fn scan_depth(&self) -> u32 {
+        self.scan_depth.unwrap_or(1).clamp(1, 4)
+    }
 }
 
 #[derive(Deserialize, Serialize, Default, Clone)]
@@ -76,6 +116,7 @@ pub struct Resolved {
     pub log_path: String,
     pub source: String,
     pub shell: Vec<String>,
+    pub log_max: u64,
 }
 
 pub struct Report {
@@ -195,6 +236,195 @@ pub fn save(path: &Path, cfg: &mut Config) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut, String> {
+    if !path.exists() {
+        return Ok(toml_edit::DocumentMut::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.to_string_lossy(), e))?;
+    if raw.trim().is_empty() {
+        return Ok(toml_edit::DocumentMut::new());
+    }
+    raw.parse()
+        .map_err(|e| format!("{}: {}", path.to_string_lossy(), e))
+}
+
+fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+pub fn put_service(path: &Path, key: &str, svc: &Service) -> Result<(), String> {
+    let mut out = svc.clone();
+    if out.name == key {
+        out.name = String::new();
+    }
+    out.dir = compact(&out.dir);
+    let body = toml::to_string(&out).map_err(|e| e.to_string())?;
+    let parsed = body
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+    let table = parsed.as_table().clone();
+
+    let mut doc = read_doc(path)?;
+    if doc.get("services").is_none() {
+        doc["services"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let services = doc["services"]
+        .as_table_mut()
+        .ok_or_else(|| format!("{}: services is not a table", path.to_string_lossy()))?;
+    services.insert(key, toml_edit::Item::Table(table));
+    write_doc(path, &doc)
+}
+
+pub fn drop_service(path: &Path, key: &str) -> Result<(), String> {
+    let mut doc = read_doc(path)?;
+    if let Some(services) = doc.get_mut("services").and_then(|i| i.as_table_mut()) {
+        services.remove(key);
+    }
+    write_doc(path, &doc)
+}
+
+pub fn set_service_port(path: &Path, key: &str, port: i64) -> Result<(), String> {
+    let mut doc = read_doc(path)?;
+    let services = doc
+        .get_mut("services")
+        .and_then(|i| i.as_table_mut())
+        .ok_or_else(|| format!("{}: no [services] table", path.to_string_lossy()))?;
+    let entry = services
+        .get_mut(key)
+        .and_then(|i| i.as_table_mut())
+        .ok_or_else(|| format!("{}: no [services.{}]", path.to_string_lossy(), key))?;
+    entry.insert("port", toml_edit::value(port));
+    write_doc(path, &doc)
+}
+
+const DEFAULT_KEYS: [&str; 11] = [
+    "adapter",
+    "command",
+    "host",
+    "host_suffix",
+    "log_dir",
+    "log_max_mb",
+    "port_start",
+    "scan_depth",
+    "shell",
+    "strict_port",
+    "with_tui",
+];
+
+fn toml_item(raw: &str) -> toml_edit::Item {
+    if raw == "true" {
+        return toml_edit::value(true);
+    }
+    if raw == "false" {
+        return toml_edit::value(false);
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return toml_edit::value(n);
+    }
+    toml_edit::value(raw.trim_matches('"').to_string())
+}
+
+pub fn set_key(path: &Path, dotted: &str, raw: &str) -> Result<String, String> {
+    let (section, key) = match dotted.split_once('.') {
+        Some((s, k)) => (s, k),
+        None => ("defaults", dotted),
+    };
+    if section != "defaults" {
+        return Err(format!(
+            "only defaults.<key> is settable, not '{}'",
+            section
+        ));
+    }
+    if !DEFAULT_KEYS.contains(&key) {
+        return Err(format!(
+            "unknown key '{}' — one of: {}",
+            key,
+            DEFAULT_KEYS.join(", ")
+        ));
+    }
+
+    let mut doc = read_doc(path)?;
+    if doc.get("defaults").is_none() {
+        doc["defaults"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = doc["defaults"]
+        .as_table_mut()
+        .ok_or_else(|| format!("{}: defaults is not a table", path.to_string_lossy()))?;
+    table.insert(key, toml_item(raw));
+    write_doc(path, &doc)?;
+    Ok(format!("defaults.{} = {}", key, raw))
+}
+
+fn put_fields(
+    table: &mut toml_edit::Table,
+    port: i64,
+    host: &str,
+    group: &str,
+) {
+    table.insert("port", toml_edit::value(port));
+    table.insert("host", toml_edit::value(host.to_string()));
+    if group.is_empty() {
+        table.remove("group");
+    } else {
+        table.insert("group", toml_edit::value(group.to_string()));
+    }
+}
+
+pub fn set_service_fields(
+    path: &Path,
+    key: &str,
+    port: i64,
+    host: &str,
+    group: &str,
+) -> Result<(), String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("port {} out of range 1-65535", port));
+    }
+    if host.trim().is_empty() {
+        return Err("host cannot be empty".to_string());
+    }
+    let mut doc = read_doc(path)?;
+    let services = doc
+        .get_mut("services")
+        .and_then(|i| i.as_table_mut())
+        .ok_or_else(|| format!("{}: no [services] table", path.to_string_lossy()))?;
+    let entry = services
+        .get_mut(key)
+        .and_then(|i| i.as_table_mut())
+        .ok_or_else(|| format!("{}: no [services.{}]", path.to_string_lossy(), key))?;
+    put_fields(entry, port, host.trim(), group.trim());
+    write_doc(path, &doc)
+}
+
+pub fn set_project_fields(
+    path: &Path,
+    port: i64,
+    host: &str,
+    group: &str,
+) -> Result<(), String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("port {} out of range 1-65535", port));
+    }
+    if host.trim().is_empty() {
+        return Err("host cannot be empty".to_string());
+    }
+    let mut doc = read_doc(path)?;
+    let table = doc.as_table_mut();
+    put_fields(table, port, host.trim(), group.trim());
+    write_doc(path, &doc)
+}
+
+pub fn set_project_port(path: &Path, port: i64) -> Result<(), String> {
+    let mut doc = read_doc(path)?;
+    doc["port"] = toml_edit::value(port);
+    write_doc(path, &doc)
+}
+
 fn normalize(cfg: &mut Config) {
     for (key, svc) in cfg.services.iter_mut() {
         if &svc.name == key {
@@ -310,6 +540,7 @@ impl Config {
                 .to_string(),
             source: source.to_string(),
             shell: resolve_shell(&self.defaults),
+            log_max: self.defaults.clone().unwrap_or_default().log_max_bytes(),
         }
     }
 }
@@ -353,4 +584,73 @@ pub fn detect_adapter(dir: &str) -> String {
         "generic"
     };
     adapter.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("devdock-config-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn set_key_writes_defaults_and_rejects_typos() {
+        let dir = tmp("setkey");
+        let path = dir.join("config.toml");
+        fs::write(&path, "# keep\nroots = []\n").unwrap();
+
+        set_key(&path, "defaults.host", "localhost").unwrap();
+        set_key(&path, "port_start", "4100").unwrap();
+        set_key(&path, "strict_port", "false").unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep"), "{}", raw);
+        assert!(raw.contains("host = \"localhost\""), "{}", raw);
+        assert!(raw.contains("port_start = 4100"), "{}", raw);
+        assert!(raw.contains("strict_port = false"), "{}", raw);
+
+        assert!(set_key(&path, "defaults.hots", "x").is_err());
+        assert!(set_key(&path, "services.web", "x").is_err());
+    }
+
+    #[test]
+    fn edits_keep_user_comments() {
+        let dir = tmp("comments");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "# my notes\nroots = [\"~/work\"]\n\n[services.web]\nport = 3000\nhost = \"web.localhost\"  # keep me\n",
+        )
+        .unwrap();
+
+        let api = Service {
+            host: "api.localhost".to_string(),
+            port: Some(3001),
+            ..Service::default()
+        };
+        put_service(&path, "api", &api).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# my notes"), "{}", raw);
+        assert!(raw.contains("keep me"), "{}", raw);
+        assert!(raw.contains("[services.api]"), "{}", raw);
+        assert!(raw.contains("port = 3001"), "{}", raw);
+
+        set_service_port(&path, "web", 4000).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# my notes"), "{}", raw);
+        assert!(raw.contains("keep me"), "{}", raw);
+        assert!(raw.contains("[services.api]"), "{}", raw);
+
+        drop_service(&path, "web").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("[services.web]"), "{}", raw);
+        assert!(raw.contains("# my notes"), "{}", raw);
+        assert!(raw.contains("[services.api]"), "{}", raw);
+    }
 }

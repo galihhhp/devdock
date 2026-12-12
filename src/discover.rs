@@ -130,26 +130,13 @@ impl<'a> Builder<'a> {
         if Path::new(dir).join(PROJECT_FILE).is_file() {
             self.load(dir);
         }
-
-        let entries = match fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        let mut children: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "node_modules" {
-                continue;
-            }
-            children.push(path);
-        }
-        children.sort();
-
-        for child in children {
+        let depth = self
+            .cfg
+            .defaults
+            .as_ref()
+            .map(|d| d.scan_depth())
+            .unwrap_or(1);
+        for child in walk_dirs(dir, depth) {
             if child.join(PROJECT_FILE).is_file() {
                 self.load(&child.to_string_lossy());
             }
@@ -267,16 +254,54 @@ fn validate(services: &[Resolved]) -> Vec<String> {
     errs
 }
 
-pub fn free_port(services: &[Resolved], start: i64) -> i64 {
+pub fn dirs_in(dir: &str) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        children.push(path);
+    }
+    children.sort();
+    children
+}
+
+pub fn walk_dirs(root: &str, depth: u32) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut level = dirs_in(root);
+    for _ in 0..depth.max(1) {
+        out.extend(level.iter().cloned());
+        let mut next: Vec<PathBuf> = Vec::new();
+        for dir in &level {
+            next.extend(dirs_in(&dir.to_string_lossy()));
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    out
+}
+
+pub fn free_port(services: &[Resolved], start: i64) -> Option<i64> {
     let used: Vec<i64> = services.iter().map(|s| s.port).collect();
     let mut port = if start < 1 { 3000 } else { start };
     while port <= 65535 {
-        if !used.contains(&port) {
-            return port;
+        if !used.contains(&port) && !crate::proc::listening("", port) {
+            return Some(port);
         }
         port += 1;
     }
-    start
+    None
 }
 
 pub fn has_dev_script(dir: &str) -> bool {
@@ -292,4 +317,53 @@ pub fn has_dev_script(dir: &str) -> bool {
         .and_then(|s| s.get("dev"))
         .map(|v| v.is_string())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("devdock-discover-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn walk_dirs_respects_depth_and_skips_junk() {
+        let root = tmp("walk");
+        fs::create_dir_all(root.join("app1").join("packages").join("pkg1")).unwrap();
+        fs::create_dir_all(root.join("node_modules").join("junk")).unwrap();
+        fs::create_dir_all(root.join(".cache")).unwrap();
+        let base = root.to_str().unwrap();
+
+        let one = walk_dirs(base, 1);
+        assert_eq!(one.len(), 1, "{:?}", one);
+        assert!(one[0].ends_with("app1"));
+
+        let two = walk_dirs(base, 2);
+        assert!(two.iter().any(|p| p.ends_with("packages")), "{:?}", two);
+        assert!(
+            !two.iter()
+                .any(|p| p.to_string_lossy().contains("node_modules")),
+            "{:?}",
+            two
+        );
+        assert!(
+            !two.iter().any(|p| p.to_string_lossy().contains(".cache")),
+            "{:?}",
+            two
+        );
+    }
+
+    #[test]
+    fn free_port_skips_a_port_that_is_already_listening() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = listener.local_addr().unwrap().port() as i64;
+        let got = free_port(&[], busy).expect("a free port above the busy one");
+        assert_ne!(got, busy);
+        assert!(got > busy, "got {}", got);
+    }
 }

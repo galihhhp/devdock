@@ -18,8 +18,6 @@ fn which(bin: &str) -> Option<String> {
 pub fn open(target: &str) -> Result<(), String> {
     let candidates: Vec<&str> = if cfg!(target_os = "macos") {
         vec!["open"]
-    } else if cfg!(target_os = "windows") {
-        vec!["rundll32"]
     } else {
         vec!["xdg-open", "open"]
     };
@@ -35,6 +33,20 @@ pub fn open(target: &str) -> Result<(), String> {
         }
     }
     Err("no opener found (xdg-open)".to_string())
+}
+
+pub fn proc_start_marker(pid: i32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub fn copy(text: &str) -> Result<(), String> {
@@ -101,16 +113,6 @@ pub fn port_owner(port: i64) -> (i32, String) {
         }
     }
 
-    if cfg!(target_os = "windows") {
-        if let Ok(out) = Command::new("netstat").args(["-ano", "-p", "TCP"]).output() {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                if let Some(found) = parse_netstat(&text, &port_str) {
-                    return found;
-                }
-            }
-        }
-    }
-
     (0, String::new())
 }
 
@@ -166,23 +168,4 @@ fn parse_ss(text: &str) -> (i32, String) {
         return (pid, name);
     }
     (0, String::new())
-}
-
-fn parse_netstat(text: &str, port: &str) -> Option<(i32, String)> {
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        if !fields[1].ends_with(&format!(":{}", port)) {
-            continue;
-        }
-        if !fields[3].eq_ignore_ascii_case("LISTENING") {
-            continue;
-        }
-        if let Ok(pid) = fields[4].parse::<i32>() {
-            return Some((pid, String::new()));
-        }
-    }
-    None
 }

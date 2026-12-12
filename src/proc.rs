@@ -23,6 +23,8 @@ pub struct State {
     pub port: i64,
     pub dir: String,
     pub started_at: String,
+    #[serde(default)]
+    pub start_marker: String,
 }
 
 #[derive(Clone)]
@@ -95,7 +97,6 @@ pub fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-
 fn connect_ok(addr: String) -> bool {
     if let Ok(addrs) = addr.to_socket_addrs() {
         for a in addrs {
@@ -111,17 +112,30 @@ pub fn listening(host: &str, port: i64) -> bool {
     if port <= 0 {
         return false;
     }
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets: Vec<String> = vec![format!("127.0.0.1:{}", port), format!("[::1]:{}", port)];
     if !host.is_empty() && host != "0.0.0.0" && host != "::" {
         targets.push(format!("{}:{}", host, port));
     }
-    targets.push(format!("127.0.0.1:{}", port));
-    targets.push(format!("[::1]:{}", port));
     targets.into_iter().any(connect_ok)
 }
 
 pub fn owner(port: i64) -> (i32, String) {
     platform::port_owner(port)
+}
+
+fn marker_ok(st: &State) -> bool {
+    if st.start_marker.is_empty() {
+        return true;
+    }
+    let fresh = chrono::DateTime::parse_from_rfc3339(&st.started_at)
+        .map(|t| {
+            (chrono::Local::now() - t.with_timezone(&chrono::Local)).num_seconds() < 3
+        })
+        .unwrap_or(false);
+    if fresh {
+        return true;
+    }
+    platform::proc_start_marker(st.pid).as_deref() == Some(st.start_marker.as_str())
 }
 
 pub fn status(svc: &Resolved) -> Info {
@@ -135,20 +149,25 @@ pub fn status(svc: &Resolved) -> Info {
 
     if let Some(st) = read_state(&svc.name) {
         if alive(st.pid) {
-            info.owned = true;
-            info.pid = st.pid;
-            if !info.listening {
-                let (pid, name) = owner(svc.port);
-                if pid != 0 && pid != st.pid {
-                    info.listening = true;
-                    info.owned = false;
-                    info.owner_pid = pid;
-                    info.owner_name = name;
+            if !info.listening && !marker_ok(&st) {
+                clear_state(&svc.name);
+            } else {
+                info.owned = true;
+                info.pid = st.pid;
+                if !info.listening {
+                    let (pid, name) = owner(svc.port);
+                    if pid != 0 && pid != st.pid {
+                        info.listening = true;
+                        info.owned = false;
+                        info.owner_pid = pid;
+                        info.owner_name = name;
+                    }
                 }
+                return info;
             }
-            return info;
+        } else {
+            clear_state(&svc.name);
         }
-        clear_state(&svc.name);
     }
 
     if info.listening {
@@ -221,12 +240,12 @@ fn which(bin: &str, path: Option<&str>) -> bool {
         Some(p) => p.to_string(),
         None => std::env::var("PATH").unwrap_or_default(),
     };
-    dirs.split(':').filter(|d| !d.is_empty()).any(|d| {
-        match fs::metadata(Path::new(d).join(bin)) {
+    dirs.split(':')
+        .filter(|d| !d.is_empty())
+        .any(|d| match fs::metadata(Path::new(d).join(bin)) {
             Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
             Err(_) => false,
-        }
-    })
+        })
 }
 
 fn project_pm(dir: &str) -> String {
@@ -338,7 +357,6 @@ fn apply_env(cmd: &mut Command, svc: &Resolved, path: Option<&str>) {
             merged.insert("PATH".to_string(), p.to_string());
         }
     }
-    merged.insert("NUXT_PORT".to_string(), svc.port.to_string());
     for (k, v) in merged {
         cmd.env(k, v);
     }
@@ -372,6 +390,11 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
 
     if let Some(parent) = Path::new(&svc.log_path).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Ok(md) = fs::metadata(&svc.log_path) {
+        if md.len() >= svc.log_max {
+            let _ = fs::rename(&svc.log_path, format!("{}.1", svc.log_path));
+        }
     }
     let mut log = OpenOptions::new()
         .create(true)
@@ -415,6 +438,7 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
         port: svc.port,
         dir: svc.dir.clone(),
         started_at: stamp,
+        start_marker: platform::proc_start_marker(pid).unwrap_or_default(),
     };
     if let Err(e) = write_state(&st) {
         kill_group(pid);
@@ -487,6 +511,13 @@ pub fn stop(svc: &Resolved, timeout: Duration) -> Result<(), String> {
             return Err(format!("{} is not running", svc.name));
         }
     };
+    if !marker_ok(&st) {
+        clear_state(&svc.name);
+        return Err(format!(
+            "{}: PID {} is a different process now (stale state), cleared — nothing killed",
+            svc.name, st.pid
+        ));
+    }
 
     let pgid = if st.pgid > 0 { st.pgid } else { st.pid };
     unsafe {
@@ -528,7 +559,8 @@ mod tests {
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("devdock-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("devdock-test-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -545,7 +577,11 @@ mod tests {
     #[test]
     fn pm_from_package_manager_field() {
         let dir = tmpdir("pm-field");
-        fs::write(dir.join("package.json"), r#"{"packageManager":"pnpm@9.12.0"}"#).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"packageManager":"pnpm@9.12.0"}"#,
+        )
+        .unwrap();
         assert_eq!(project_pm(dir.to_str().unwrap()), "pnpm");
     }
 
@@ -573,8 +609,14 @@ mod tests {
     fn runner_falls_back_to_corepack() {
         let dir = tmpdir("runner-corepack");
         fake_bin(&dir, "corepack");
-        assert_eq!(runner_command("yarn", dir.to_str()), "corepack yarn run dev");
-        assert_eq!(runner_command("pnpm", dir.to_str()), "corepack pnpm run dev");
+        assert_eq!(
+            runner_command("yarn", dir.to_str()),
+            "corepack yarn run dev"
+        );
+        assert_eq!(
+            runner_command("pnpm", dir.to_str()),
+            "corepack pnpm run dev"
+        );
     }
 
     #[test]

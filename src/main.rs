@@ -4,7 +4,6 @@ mod ops;
 mod platform;
 mod proc;
 mod tui;
-mod zshrc;
 
 #[cfg(not(unix))]
 compile_error!(
@@ -13,7 +12,7 @@ compile_error!(
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -37,8 +36,10 @@ setup:
 
 config:
   devdock config path|edit|validate
-  devdock config import-zshrc [--base ~/Documents] [--force]
 
+diagnose:
+  devdock doctor                   check config, dirs, ports, adapters and logs
+  devdock version                  print the version
 shell:
   devdock names                    service names, one per line
   devdock groups                   group names with their services
@@ -76,6 +77,11 @@ fn run(args: &[String]) -> Result<i32, String> {
         "names" => run_names(),
         "groups" => run_groups(),
         "completions" => run_completions(rest),
+        "doctor" => run_doctor(),
+        "version" | "-V" | "--version" => {
+            println!("devdock {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         "help" | "-h" | "--help" => {
             print!("{}", USAGE);
             Ok(0)
@@ -346,6 +352,8 @@ _devdock() {
     'config:config subcommands'
     'names:print service names'
     'groups:print groups'
+    'doctor:check config, dirs, ports and logs'
+    'version:print the version'
     'completions:print completion script'
     'help:this text'
   )
@@ -375,7 +383,7 @@ _devdock() {
       fi
       ;;
     config)
-      _values 'subcommand' path edit validate import-zshrc
+      _values 'subcommand' path edit set validate
       ;;
     completions)
       _values 'shell' zsh bash fish
@@ -399,7 +407,7 @@ const BASH_COMPLETION: &str = r#"_devdock() {
   groups=$(devdock groups 2>/dev/null | cut -d: -f1)
 
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "tui list start stop restart status logs init add remove port scan config names groups completions help" -- "$cur"))
+    COMPREPLY=($(compgen -W "tui list start stop restart status logs init add remove port scan config names groups doctor version completions help" -- "$cur"))
     return
   fi
 
@@ -417,7 +425,7 @@ const BASH_COMPLETION: &str = r#"_devdock() {
       fi
       ;;
     config)
-      COMPREPLY=($(compgen -W "path edit validate import-zshrc" -- "$cur"))
+      COMPREPLY=($(compgen -W "path edit set validate" -- "$cur"))
       ;;
     completions)
       COMPREPLY=($(compgen -W "zsh bash fish" -- "$cur"))
@@ -431,11 +439,11 @@ const BASH_COMPLETION: &str = r#"_devdock() {
 complete -F _devdock devdock
 "#;
 
-const FISH_COMPLETION: &str = r#"complete -c devdock -f -n '__fish_use_subcommand' -a 'tui list start stop restart status logs init add remove port scan config names groups completions help'
+const FISH_COMPLETION: &str = r#"complete -c devdock -f -n '__fish_use_subcommand' -a 'tui list start stop restart status logs init add remove port scan config names groups doctor version completions help'
 complete -c devdock -f -n '__fish_seen_subcommand_from start stop restart' -a '(devdock names 2>/dev/null; devdock groups 2>/dev/null | string split -f1 ":"; echo all)'
 complete -c devdock -f -n '__fish_seen_subcommand_from status logs log remove rm delete' -a '(devdock names 2>/dev/null)'
 complete -c devdock -f -n '__fish_seen_subcommand_from port' -a '(devdock names 2>/dev/null)'
-complete -c devdock -f -n '__fish_seen_subcommand_from config' -a 'path edit validate import-zshrc'
+complete -c devdock -f -n '__fish_seen_subcommand_from config' -a 'path edit set validate'
 complete -c devdock -f -n '__fish_seen_subcommand_from completions' -a 'zsh bash fish'
 complete -c devdock -n '__fish_seen_subcommand_from add' -a '(__fish_complete_directories)'
 "#;
@@ -579,33 +587,25 @@ fn run_scan(args: &[String]) -> Result<i32, String> {
     }
 
     let cfg_path = config::config_path();
-    let (mut cfg, rep) = discover::build(&cfg_path)?;
+    let (cfg, rep) = discover::build(&cfg_path)?;
 
     let mut known: Vec<String> = rep.services.iter().map(|s| s.dir.clone()).collect();
     let mut services = rep.services.clone();
     let mut found = 0;
 
+    let defaults = cfg.defaults.clone().unwrap_or_default();
+    let depth = defaults.scan_depth();
+    let host_suffix = defaults.host_suffix().to_string();
+    let host_override = defaults.host.clone();
+    let port_start = defaults.port_start();
+
     for root in cfg.roots.clone() {
         let root_dir = config::expand(&root);
-        let entries = match fs::read_dir(&root_dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let mut children: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        children.sort();
-
-        for dir in children {
+        for dir in discover::walk_dirs(&root_dir, depth) {
             let name = match dir.file_name() {
                 Some(n) => n.to_string_lossy().to_string(),
                 None => continue,
             };
-            if name.starts_with('.') {
-                continue;
-            }
             let dir_str = dir.to_string_lossy().to_string();
             if known.contains(&dir_str) {
                 continue;
@@ -617,16 +617,25 @@ fn run_scan(args: &[String]) -> Result<i32, String> {
                 continue;
             }
 
-            let port = discover::free_port(&services, 3000);
-            let host = format!("{}.localhost", name);
-            let svc = config::Service {
-                dir: config::compact(&dir_str),
-                host: host.clone(),
-                port: Some(port),
-                ..config::Service::default()
+            let port = match discover::free_port(&services, port_start) {
+                Some(p) => p,
+                None => {
+                    return Err(format!("no free port from {} up", port_start));
+                }
+            };
+            let host = if host_override.is_empty() {
+                format!("{}{}", name, host_suffix)
+            } else {
+                host_override.clone()
             };
             if write {
-                cfg.services.insert(name.clone(), svc);
+                let svc = config::Service {
+                    dir: config::compact(&dir_str),
+                    host: host.clone(),
+                    port: Some(port),
+                    ..config::Service::default()
+                };
+                config::put_service(&cfg_path, &name, &svc)?;
             }
             known.push(dir_str.clone());
             services.push(config::Resolved {
@@ -644,6 +653,7 @@ fn run_scan(args: &[String]) -> Result<i32, String> {
                 log_path: String::new(),
                 source: String::new(),
                 shell: Vec::new(),
+                log_max: defaults.log_max_bytes(),
             });
             found += 1;
             println!(
@@ -665,7 +675,6 @@ fn run_scan(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    config::save(&cfg_path, &mut cfg)?;
     println!(
         "\nsaved {} service(s) to {}",
         found,
@@ -746,14 +755,18 @@ fn run_add(args: &[String]) -> Result<i32, String> {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "service".to_string());
     }
-    if host.is_empty() {
-        host = format!("{}.localhost", name);
-    }
-
     let cfg_path = config::config_path();
-    let (mut cfg, rep) = discover::build(&cfg_path)?;
+    let (cfg, rep) = discover::build(&cfg_path)?;
+    let defaults = cfg.defaults.clone().unwrap_or_default();
+    if host.is_empty() {
+        host = defaults.host_for(&name);
+    }
     if port == 0 {
-        port = discover::free_port(&rep.services, 3000);
+        let start = defaults.port_start();
+        port = match discover::free_port(&rep.services, start) {
+            Some(p) => p,
+            None => return Err(format!("no free port from {} up", start)),
+        };
     }
     if let Some(other) = rep.services.iter().find(|s| s.port == port) {
         return Err(format!("port {} already used by {}", port, other.name));
@@ -774,8 +787,7 @@ fn run_add(args: &[String]) -> Result<i32, String> {
     }
 
     svc.dir = config::compact(&dir);
-    cfg.services.insert(name.clone(), svc);
-    config::save(&cfg_path, &mut cfg)?;
+    config::put_service(&cfg_path, &name, &svc)?;
     println!("added {} → {}  {}", name, host, dir);
     println!("port is locked to {}", port);
     Ok(0)
@@ -880,7 +892,7 @@ fn run_port(args: &[String]) -> Result<i32, String> {
 
 fn run_config(args: &[String]) -> Result<i32, String> {
     if args.is_empty() {
-        return Err("config needs a subcommand: path | edit | validate | import-zshrc".to_string());
+        return Err("config needs a subcommand: path | edit | set | validate".to_string());
     }
     let path = config::config_path();
     match args[0].as_str() {
@@ -888,9 +900,15 @@ fn run_config(args: &[String]) -> Result<i32, String> {
             println!("{}", path.to_string_lossy());
             Ok(0)
         }
+        "set" => {
+            if args.len() < 3 {
+                return Err("config set needs <key> <value>, e.g. config set host localhost".to_string());
+            }
+            println!("{}", config::set_key(&path, &args[1], &args[2])?);
+            Ok(0)
+        }
         "edit" => run_edit(&path),
         "validate" => run_validate(&path),
-        "import-zshrc" => run_import(&path, &args[1..]),
         other => Err(format!("unknown config subcommand {:?}", other)),
     }
 }
@@ -948,38 +966,100 @@ fn run_validate(path: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-fn run_import(path: &Path, args: &[String]) -> Result<i32, String> {
-    let mut force = false;
-    let mut base = "~/Documents".to_string();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--force" || a == "-f" {
-            force = true;
-        } else if a == "--base" {
-            i += 1;
-            if i >= args.len() {
-                return Err("--base needs a value".to_string());
-            }
-            base = args[i].clone();
-        } else if let Some(v) = a.strip_prefix("--base=") {
-            base = v.to_string();
-        } else {
-            return Err(format!("unknown flag {:?}", a));
-        }
-        i += 1;
+fn addr_unresolvable(host: &str, port: i64) -> bool {
+    use std::net::ToSocketAddrs;
+
+    if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        return false;
+    }
+    match (host, port as u16).to_socket_addrs() {
+        Ok(mut it) => it.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+fn run_doctor() -> Result<i32, String> {
+    let path = config::config_path();
+    println!("config    {}", path.to_string_lossy());
+    if !path.exists() {
+        println!("status    missing — run: devdock init");
+        return Ok(1);
+    }
+    let (cfg, rep) = discover::build(&path)?;
+    let defaults = cfg.defaults.clone().unwrap_or_default();
+    println!("ports     from {}", defaults.port_start());
+    println!(
+        "logs      rotate at {} MB",
+        defaults.log_max_mb.unwrap_or(10)
+    );
+    println!(
+        "scan      {} level(s) under each root",
+        defaults.scan_depth()
+    );
+
+    let mut problems = 0;
+    for w in &rep.warnings {
+        println!("warn      {}", w);
+    }
+    for e in &rep.errors {
+        println!("error     {}", e);
+        problems += 1;
     }
 
-    let home = config::home();
-    let zshrc_path = home.join(".zshrc");
-    let count = zshrc::import_zshrc(&zshrc_path, path, &base, force)?;
+    for svc in &rep.services {
+        let info = proc::status(svc);
+        let mut notes: Vec<String> = Vec::new();
+        match info.label() {
+            "starting" => notes.push("not listening yet".to_string()),
+            "held" => notes.push(format!(
+                "port held by {} ({})",
+                if info.owner_name.is_empty() {
+                    "another process"
+                } else {
+                    info.owner_name.as_str()
+                },
+                info.owner_pid
+            )),
+            _ => {}
+        }
+        if addr_unresolvable(&svc.host, svc.port) {
+            notes.push(format!(
+                "{} does not resolve here — set defaults.host = \"localhost\"",
+                svc.host
+            ));
+        }
+        let detected = config::detect_adapter(&svc.dir);
+        if detected != "generic" && detected != svc.adapter {
+            notes.push(format!(
+                "adapter {} but package.json says {}",
+                svc.adapter, detected
+            ));
+        }
+        let bytes = fs::metadata(&svc.log_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "{:<9} {:<34} {:<28} {:<8} {:>6.1}MB{}",
+            info.label(),
+            svc.name,
+            svc.url,
+            svc.adapter,
+            bytes as f64 / (1024.0 * 1024.0),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  ! {}", notes.join("; "))
+            }
+        );
+        if !notes.is_empty() {
+            problems += 1;
+        }
+    }
+
     println!(
-        "imported {} services from {} (base {})\n",
-        count,
-        zshrc_path.to_string_lossy(),
-        base
+        "\n{} service(s), {} problem(s)",
+        rep.services.len(),
+        problems
     );
-    run_validate(path)
+    Ok(if problems > 0 { 1 } else { 0 })
 }
 
 #[cfg(test)]
@@ -1002,6 +1082,7 @@ mod tests {
             log_path: format!("/tmp/{}.log", name),
             source: "config".to_string(),
             shell: Vec::new(),
+            log_max: 0,
         }
     }
 

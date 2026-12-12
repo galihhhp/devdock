@@ -18,7 +18,7 @@ fn entry_key(cfg: &config::Config, name: &str) -> Option<String> {
 }
 
 pub fn remove(cfg_path: &Path, svc: &Resolved) -> Result<String, String> {
-    let mut cfg = config::load(cfg_path)?;
+    let cfg = config::load(cfg_path)?;
     let mut note = String::new();
 
     if proc::status(svc).owned {
@@ -27,18 +27,9 @@ pub fn remove(cfg_path: &Path, svc: &Resolved) -> Result<String, String> {
     }
 
     if svc.source == "config" {
-        let key = match entry_key(&cfg, &svc.name) {
-            Some(k) => k,
-            None => {
-                return Err(format!(
-                    "{} not found in {}",
-                    svc.name,
-                    cfg_path.to_string_lossy()
-                ))
-            }
-        };
-        cfg.services.remove(&key);
-        config::save(cfg_path, &mut cfg)?;
+        let key = entry_key(&cfg, &svc.name)
+            .ok_or_else(|| format!("{} not found in {}", svc.name, cfg_path.to_string_lossy()))?;
+        config::drop_service(cfg_path, &key)?;
         note.push_str("removed from machine config");
         return Ok(note);
     }
@@ -47,8 +38,7 @@ pub fn remove(cfg_path: &Path, svc: &Resolved) -> Result<String, String> {
     note.push_str(&format!("deleted {}", config::compact(&svc.source)));
 
     if let Some(key) = entry_key(&cfg, &svc.name) {
-        cfg.services.remove(&key);
-        config::save(cfg_path, &mut cfg)?;
+        config::drop_service(cfg_path, &key)?;
         note.push_str(", removed from machine config");
     }
     Ok(note)
@@ -59,32 +49,15 @@ pub fn set_port(cfg_path: &Path, svc: &Resolved, port: i64) -> Result<String, St
         return Err(format!("port {} out of range 1-65535", port));
     }
 
+    let cfg = config::load(cfg_path)?;
+
     if svc.source == "config" {
-        let mut cfg = config::load(cfg_path)?;
-        let key = match entry_key(&cfg, &svc.name) {
-            Some(k) => k,
-            None => {
-                return Err(format!(
-                    "{} not found in {}",
-                    svc.name,
-                    cfg_path.to_string_lossy()
-                ))
-            }
-        };
-        let mut entry = cfg.services.get(&key).cloned().unwrap_or_default();
-        entry.port = Some(port);
-        cfg.services.insert(key, entry);
-        config::save(cfg_path, &mut cfg)?;
+        let key = entry_key(&cfg, &svc.name)
+            .ok_or_else(|| format!("{} not found in {}", svc.name, cfg_path.to_string_lossy()))?;
+        config::set_service_port(cfg_path, &key, port)?;
         return Ok(config::compact(&cfg_path.to_string_lossy()));
     }
 
-    let dir = Path::new(&svc.source)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| svc.dir.clone());
-    let mut project = config::load_project(&dir)?;
-    project.port = Some(port);
-    project.dir = String::new();
-    config::write_project(&dir, &project, true)?;
+    config::set_project_port(Path::new(&svc.source), port)?;
     Ok(config::compact(&svc.source))
 }

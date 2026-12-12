@@ -10,7 +10,7 @@ The point of devdock is that **a service always runs on the port you configured*
 │ ○ api            3001 │  ➜ Local: http://web.localhost:3000       │
 │ ◐ admin          3002 │                                           │
 └───────────────────────┴───────────────────────────────────────────┘
-  j/k move  s start/stop  r restart  o open  c copy  d remove  a/A shown
+  j/k move  s start/stop  r restart  o open  c copy  d remove  a add  S/X shown
 ```
 
 ## Install
@@ -97,6 +97,43 @@ devdock config edit      # opens $EDITOR, validates on save
 | `name` | folder name | display name override |
 | `group` | none | start/stop this service with others: `devdock start <group>` |
 
+### Defaults
+
+`[defaults]` in the machine config applies to every service that does not override it:
+
+```toml
+[defaults]
+shell = "/bin/zsh"      # "" execs the command without a shell
+log_dir = "~/.logs"
+log_max_mb = 10         # rotate <name>.log to <name>.log.1 past this size
+port_start = 3000       # first port `add` and `scan` try
+host_suffix = ".test"   # host pattern for new services (default .localhost)
+scan_depth = 2          # folder levels `scan` walks under each root
+with_tui = false        # keep the framework's own terminal UI
+```
+
+| field | default | meaning |
+|---|---|---|
+| `shell` | `$SHELL` | shell used to launch commands |
+| `log_dir` | state dir | where service logs live |
+| `command` | auto-detected | dev command for services without one |
+| `adapter` | auto-detected | force one adapter for every service |
+| `strict_port` | `true` | pass the framework's strict-port flag |
+| `with_tui` | `false` | keep the framework's own terminal UI |
+| `log_max_mb` | `10` | log rotation threshold |
+| `port_start` | `3000` | first port tried by `add` and `scan` |
+| `host_suffix` | `.localhost` | host suffix for new services |
+| `host` | none | fixed host for every new service, overrides `host_suffix` |
+| `scan_depth` | `1` | levels walked under each root |
+
+Edits made by `add`, `port`, `remove` and `scan --write` touch only the key they
+change, so comments you add to `config.toml` survive.
+
+`<name>.localhost` resolves to `127.0.0.1` on macOS and in every browser, but a
+few Linux setups only special-case the bare `localhost`. If `devdock doctor`
+reports a host that does not resolve, set `host = "localhost"` under `[defaults]`
+and every new service uses that instead of a per-service subdomain.
+
 ### Groups
 
 A group is just a name on a service. Give two or more services the same `group` and they move together:
@@ -134,7 +171,7 @@ Detection reads `package.json`. Unknown stacks fall back to `generic`, which set
 | `devdock` | open the TUI |
 | `devdock list [--json]` | services and their status |
 | `devdock start\|stop\|restart <name\|group\|all>` | control services, one process per service in parallel |
-| `devdock status <name>` | exit 0 when running on its port |
+| `devdock status <name>` | exit 0 when running on its port, 3 when not |
 | `devdock logs <name> [-f]` | print or follow the log |
 | `devdock add <dir>` | register a project (`--project`, `--port`, `--host`, `--name`, `--group`) |
 | `devdock remove <name>` | stop and unregister |
@@ -144,12 +181,14 @@ Detection reads `package.json`. Unknown stacks fall back to `generic`, which set
 | `devdock groups` | group names with their services |
 | `devdock completions <shell>` | completion script for zsh, bash or fish |
 | `devdock config path\|edit\|validate` | config helpers |
+| `devdock doctor` | check config, dirs, ports, adapters and log sizes |
+| `devdock version` | print the version |
 
 ### TUI keys
 
-`j`/`k` or arrows move · `s` start/stop · `r` restart · `o` open in browser · `c` copy URL · `d` remove (asks first) · `a`/`A` start/stop everything shown (narrow it with `/`) · `/` filter · `g`/`G` top/bottom · `q` quit
+`j`/`k` or arrows move · `s` start/stop · `r` restart · `o` open in browser · `c` copy URL · `d` remove (asks first) · `a` add a project with the folder picker · `S`/`X` start/stop everything shown (narrow it with `/`) · `/` filter · `g`/`G` top/bottom · `q` quit
 
-Logs live in `~/.local/state/devdock/logs/<name>.log`. Service state lives in `~/.local/state/devdock/`.
+Logs live in `~/.local/state/devdock/logs/<name>.log`. Service state lives in `~/.local/state/devdock/`. A log that grows past `log_max_mb` is rotated to `<name>.log.1` on the next start.
 
 ## Shell completion
 
