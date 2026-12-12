@@ -13,7 +13,35 @@ The point of devdock is that **a service always runs on the port you configured*
   j/k move  s start/stop  r restart  o open  c copy  d remove  a add  S/X shown
 ```
 
+## Release
+
+`./release.sh` does the git work; you run it, nothing is pushed automatically.
+
+```sh
+./release.sh push                  # push the current branch
+./release.sh release patch         # bump, tag, push, create the GitHub release
+./release.sh release minor         # same, minor bump
+./release.sh gh                    # just the GitHub release for the newest tag
+./release.sh release --dry-run     # print the commands, change nothing
+```
+
+`release` refuses on a dirty tree and on an existing tag, runs `./build.sh` (which
+fails on warnings) before tagging, and uploads the locally built binary as
+`devdock-<os>-<arch>`. A failed push leaves the local tag behind: re-run the push
+with `git push origin <tag>`.
+
 ## Install
+
+Prebuilt binary for macOS (arm64, x86_64) and Linux (x86_64, arm64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/galihhhp/devdock/main/install.sh | sh
+```
+
+It picks the right asset from the latest release and drops it in `~/.local/bin`.
+`./install.sh --dry-run` prints what it would fetch without downloading anything.
+
+Or build it yourself:
 
 ```sh
 cargo install --git https://github.com/galihhhp/devdock
