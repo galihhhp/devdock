@@ -13,23 +13,6 @@ The point of devdock is that **a service always runs on the port you configured*
   j/k move  s start/stop  r restart  o open  c copy  d remove  a add  S/X shown
 ```
 
-## Release
-
-`./release.sh` does the git work; you run it, nothing is pushed automatically.
-
-```sh
-./release.sh push                  # push the current branch
-./release.sh release patch         # bump, tag, push, create the GitHub release
-./release.sh release minor         # same, minor bump
-./release.sh gh                    # just the GitHub release for the newest tag
-./release.sh release --dry-run     # print the commands, change nothing
-```
-
-`release` refuses on a dirty tree and on an existing tag, runs `./build.sh` (which
-fails on warnings) before tagging, and uploads the locally built binary as
-`devdock-<os>-<arch>`. A failed push leaves the local tag behind: re-run the push
-with `git push origin <tag>`.
-
 ## Install
 
 Prebuilt binary for macOS (arm64, x86_64) and Linux (x86_64, arm64):
@@ -55,6 +38,16 @@ install -m 755 target/release/devdock ~/.local/bin/devdock
 ```
 
 Requirements: macOS or Linux. Rust 1.74+ to build.
+
+### Uninstall
+
+```sh
+rm ~/.local/bin/devdock
+rm -rf ~/.config/devdock ~/.local/state/devdock
+```
+
+devdock runs nothing in the background — no launchd plist, no shell hook — so the
+binary and those two directories are the whole install.
 
 ## Quick start
 
@@ -283,6 +276,23 @@ rex will keep doing that.
 ## Why not just run `yarn dev`?
 
 Because after four projects you stop remembering which one is on which port, and `lsof` is not a dashboard. devdock keeps the list, keeps the ports honest, and puts the log next to the status.
+
+## Release
+
+`./release.sh` does the git work; you run it, nothing is pushed automatically.
+
+```sh
+./release.sh push                  # push the current branch
+./release.sh release patch         # bump, tag, push, create the GitHub release
+./release.sh release minor         # same, minor bump
+./release.sh gh                    # just the GitHub release for the newest tag
+./release.sh release --dry-run     # print the commands, change nothing
+```
+
+`release` refuses on a dirty tree and on an existing tag, runs `./build.sh` (which
+fails on warnings) before tagging, and uploads the locally built binary as
+`devdock-<os>-<arch>`. A failed push leaves the local tag behind: re-run the push
+with `git push origin <tag>`.
 
 ## License
 
