@@ -306,10 +306,10 @@ fn env_shell(svc: &Resolved) -> String {
     }
 }
 
-fn shell_path(shell: &str) -> Option<String> {
+fn shell_path_once(shell: &str, flag: &str) -> Option<String> {
     let script = format!("printf '{0}%s{0}' \"$PATH\"", PATH_MARK);
     let mut child = Command::new(shell)
-        .args(["-ilc", &script])
+        .args([flag, &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -340,6 +340,44 @@ fn shell_path(shell: &str) -> Option<String> {
     } else {
         Some(path)
     }
+}
+
+fn path_cache_file() -> PathBuf {
+    config::state_dir().join("shell_path.txt")
+}
+
+fn cached_shell_path() -> Option<String> {
+    let raw = fs::read_to_string(path_cache_file()).ok()?;
+    let path = raw.trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn shell_path(shell: &str) -> Option<String> {
+    let live = shell_path_once(shell, "-ilc").or_else(|| shell_path_once(shell, "-lc"));
+    if let Some(path) = &live {
+        let file = path_cache_file();
+        if let Some(parent) = file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&file, path);
+        return Some(path.clone());
+    }
+    cached_shell_path()
+}
+
+fn not_found_hint(tail: &[String], path: Option<&str>) -> Option<String> {
+    if !tail.iter().any(|l| l.contains("command not found")) {
+        return None;
+    }
+    let resolved = path.unwrap_or("<inherited from devdock>");
+    Some(format!(
+        "devdock: a command was not found on PATH: {}\nfix: pin env = {{ PATH = '...' }} for this service in config.toml",
+        resolved
+    ))
 }
 
 fn apply_env(cmd: &mut Command, svc: &Resolved, path: Option<&str>) {
@@ -460,12 +498,15 @@ pub fn start(svc: &Resolved, with_tui: bool, timeout: Duration) -> Result<(), St
                     svc.name, svc.port
                 ));
             }
-            return Err(format!(
-                "{} exited before binding port {}\n{}",
-                svc.name,
-                svc.port,
-                tail.join("\n")
-            ));
+            let mut lines = vec![format!(
+                "{} exited before binding port {}",
+                svc.name, svc.port
+            )];
+            lines.extend(tail.iter().cloned());
+            if let Some(hint) = not_found_hint(&tail, path.as_deref()) {
+                lines.push(hint);
+            }
+            return Err(lines.join("\n"));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -622,5 +663,37 @@ mod tests {
         let dir = tmpdir("runner-bun");
         fake_bin(&dir, "corepack");
         assert_eq!(runner_command("bun", dir.to_str()), "bun run dev");
+    }
+
+    fn fake_shell(dir: &Path) -> String {
+        let path = dir.join("fakesh");
+        let body = format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -ilc) exit 1 ;;\n  -lc) printf '{0}/usr/bin{0}' ;;\nesac\n",
+            PATH_MARK
+        );
+        fs::write(&path, body).unwrap();
+        let mut perm = fs::metadata(&path).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&path, perm).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn shell_path_retries_non_interactive() {
+        let dir = tmpdir("shell-retry");
+        let shell = fake_shell(&dir);
+        assert!(shell_path_once(&shell, "-ilc").is_none());
+        assert_eq!(
+            shell_path_once(&shell, "-lc").as_deref(),
+            Some("/usr/bin")
+        );
+    }
+
+    #[test]
+    fn hint_only_on_command_not_found() {
+        let tail = vec!["zsh:1: command not found: yarn".to_string()];
+        let hint = not_found_hint(&tail, Some("/usr/bin:/bin")).unwrap();
+        assert!(hint.contains("/usr/bin:/bin"));
+        assert!(not_found_hint(&["listening on 3000".to_string()], None).is_none());
     }
 }
